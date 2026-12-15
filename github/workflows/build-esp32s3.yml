@@ -1,0 +1,119 @@
+name: Build Bruce ESP32-S3 from zip
+
+on:
+  workflow_dispatch:
+    inputs:
+      zip_path:
+        description: 'Path to the zip file in the repo'
+        required: true
+        default: 'brucey.zip'
+      environment:
+        description: 'PlatformIO env name for your ESP32-S3 board'
+        required: true
+        default: 'esp32-s3-devkitc-1'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Verify zip exists
+        run: |
+          if [ ! -f "${{ github.event.inputs.zip_path }}" ]; then
+            echo "::error::Zip not found at '${{ github.event.inputs.zip_path }}'"
+            echo "Files in repo root:"
+            ls -la
+            exit 1
+          fi
+
+      - name: Unzip Bruce source
+        run: |
+          mkdir -p src_tree
+          unzip -q "${{ github.event.inputs.zip_path }}" -d src_tree
+
+          # If the zip wraps everything in a single top-level folder, flatten it
+          shopt -s nullglob dotglob
+          entries=(src_tree/*)
+          if [ ${#entries[@]} -eq 1 ] && [ -d "${entries[0]}" ]; then
+            echo "Flattening single top-level folder: ${entries[0]}"
+            mv "${entries[0]}"/* src_tree/
+            rmdir "${entries[0]}"
+          fi
+
+          echo "=== src_tree contents ==="
+          ls -la src_tree | head -60
+
+          if [ ! -f src_tree/platformio.ini ]; then
+            echo "::error::platformio.ini not found after unzip"
+            find src_tree -maxdepth 3 -name platformio.ini
+            exit 1
+          fi
+
+      - name: List available PlatformIO environments
+        run: |
+          cd src_tree
+          echo "=== ESP32-S3 env names ==="
+          grep -E '^\[env:.*s3' platformio.ini || true
+          echo "=== All env names (first 100) ==="
+          grep -E '^\[env:' platformio.ini | head -100
+
+      - name: Check requested env exists
+        run: |
+          cd src_tree
+          ENV="${{ github.event.inputs.environment }}"
+          if ! grep -q "^\[env:${ENV}\]" platformio.ini; then
+            echo "::error::Env '${ENV}' not found in platformio.ini"
+            echo "Available envs:"
+            grep -E '^\[env:' platformio.ini | sed 's/^\[env:\(.*\)\]/  \1/'
+            exit 1
+          fi
+          echo "Env '$ENV' is valid."
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install PlatformIO
+        run: pip install platformio
+
+      - name: Build firmware
+        run: |
+          cd src_tree
+          pio run -e "${{ github.event.inputs.environment }}"
+
+      - name: Build merged firmware (single-file flash)
+        continue-on-error: true
+        run: |
+          cd src_tree
+          pio run -t build-firmware -e "${{ github.event.inputs.environment }}"
+
+      - name: Collect artifacts
+        run: |
+          mkdir -p out
+          ENV="${{ github.event.inputs.environment }}"
+
+          if [ -f "src_tree/firmware.bin" ]; then
+            cp src_tree/firmware.bin out/firmware-merged.bin
+            echo "✓ merged firmware.bin"
+          fi
+
+          BUILD_DIR="src_tree/.pio/build/${ENV}"
+          if [ -d "$BUILD_DIR" ]; then
+            for f in firmware.bin firmware.elf bootloader.bin partitions.bin; do
+              [ -f "$BUILD_DIR/$f" ] && cp "$BUILD_DIR/$f" "out/$f" && echo "✓ $f"
+            done
+          fi
+
+          echo "=== out/ ==="
+          ls -la out
+
+      - name: Upload firmware artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: bruce-esp32s3-${{ github.event.inputs.environment }}
+          path: out/
+          if-no-files-found: error
