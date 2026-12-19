@@ -1,119 +1,142 @@
-name: Build Bruce ESP32-S3 from zip
+name: Build Brucey Firmware (ESP32-S3)
 
 on:
+  push:
+    branches: [ main, master ]
   workflow_dispatch:
-    inputs:
-      zip_path:
-        description: 'Path to the zip file in the repo'
-        required: true
-        default: 'brucey.zip'
-      environment:
-        description: 'PlatformIO env name for your ESP32-S3 board'
-        required: true
-        default: 'esp32-s3-devkitc-1'
 
 jobs:
   build:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout repo
+      - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Verify zip exists
-        run: |
-          if [ ! -f "${{ github.event.inputs.zip_path }}" ]; then
-            echo "::error::Zip not found at '${{ github.event.inputs.zip_path }}'"
-            echo "Files in repo root:"
-            ls -la
-            exit 1
-          fi
-
-      - name: Unzip Bruce source
-        run: |
-          mkdir -p src_tree
-          unzip -q "${{ github.event.inputs.zip_path }}" -d src_tree
-
-          # If the zip wraps everything in a single top-level folder, flatten it
-          shopt -s nullglob dotglob
-          entries=(src_tree/*)
-          if [ ${#entries[@]} -eq 1 ] && [ -d "${entries[0]}" ]; then
-            echo "Flattening single top-level folder: ${entries[0]}"
-            mv "${entries[0]}"/* src_tree/
-            rmdir "${entries[0]}"
-          fi
-
-          echo "=== src_tree contents ==="
-          ls -la src_tree | head -60
-
-          if [ ! -f src_tree/platformio.ini ]; then
-            echo "::error::platformio.ini not found after unzip"
-            find src_tree -maxdepth 3 -name platformio.ini
-            exit 1
-          fi
-
-      - name: List available PlatformIO environments
-        run: |
-          cd src_tree
-          echo "=== ESP32-S3 env names ==="
-          grep -E '^\[env:.*s3' platformio.ini || true
-          echo "=== All env names (first 100) ==="
-          grep -E '^\[env:' platformio.ini | head -100
-
-      - name: Check requested env exists
-        run: |
-          cd src_tree
-          ENV="${{ github.event.inputs.environment }}"
-          if ! grep -q "^\[env:${ENV}\]" platformio.ini; then
-            echo "::error::Env '${ENV}' not found in platformio.ini"
-            echo "Available envs:"
-            grep -E '^\[env:' platformio.ini | sed 's/^\[env:\(.*\)\]/  \1/'
-            exit 1
-          fi
-          echo "Env '$ENV' is valid."
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
+          python-version: '3.13'
 
-      - name: Install PlatformIO
-        run: pip install platformio
-
-      - name: Build firmware
+      # ----------------------------------------------------------------
+      # 1. Unzip brucey.zip into a workspace folder
+      # ----------------------------------------------------------------
+      - name: Locate and unzip brucey.zip
         run: |
-          cd src_tree
-          pio run -e "${{ github.event.inputs.environment }}"
+          set -e
+          ZIP_PATH=$(find . -maxdepth 3 -iname "brucey.zip" | head -n 1)
+          if [ -z "$ZIP_PATH" ]; then
+            echo "ERROR: brucey.zip not found in repository"
+            exit 1
+          fi
+          echo "Found zip: $ZIP_PATH"
+          mkdir -p firmware
+          unzip -q "$ZIP_PATH" -d firmware
+          echo "--- Extracted top-level contents ---"
+          ls -la firmware
 
-      - name: Build merged firmware (single-file flash)
+      # ----------------------------------------------------------------
+      # 2. Find platformio.ini (it may be nested one folder deep)
+      # ----------------------------------------------------------------
+      - name: Locate platformio.ini
+        id: locate
+        run: |
+          set -e
+          INI=$(find firmware -maxdepth 3 -iname "platformio.ini" | head -n 1)
+          if [ -z "$INI" ]; then
+            echo "ERROR: platformio.ini not found after unzip"
+            echo "Directory tree:"
+            find firmware -maxdepth 3 -type f | head -n 50
+            exit 1
+          fi
+          PROJECT_DIR=$(dirname "$INI")
+          echo "project_dir=$PROJECT_DIR" >> $GITHUB_OUTPUT
+          echo "platformio.ini is at: $INI"
+          echo "Project dir: $PROJECT_DIR"
+
+      # ----------------------------------------------------------------
+      # 3. Detect the ESP32-S3 environment name from platformio.ini
+      # ----------------------------------------------------------------
+      - name: Detect ESP32-S3 environment
+        id: env
+        run: |
+          set -e
+          PROJECT_DIR="${{ steps.locate.outputs.project_dir }}"
+          INI="$PROJECT_DIR/platformio.ini"
+          echo "--- Environments found in platformio.ini ---"
+          grep -E '^\[env:' "$INI" | sed 's/\[env://; s/\]//'
+
+          # Prefer esp32-s3-devkitc-1, otherwise first env containing "s3"
+          ENV_NAME=$(grep -E '^\[env:' "$INI" | sed 's/\[env://; s/\]//' | grep -i 'esp32-s3-devkitc-1' | head -n 1 || true)
+          if [ -z "$ENV_NAME" ]; then
+            ENV_NAME=$(grep -E '^\[env:' "$INI" | sed 's/\[env://; s/\]//' | grep -i 's3' | head -n 1 || true)
+          fi
+          if [ -z "$ENV_NAME" ]; then
+            echo "ERROR: No ESP32-S3 environment found in platformio.ini"
+            exit 1
+          fi
+          echo "env_name=$ENV_NAME" >> $GITHUB_OUTPUT
+          echo "Using environment: $ENV_NAME"
+
+      # ----------------------------------------------------------------
+      # 4. Install PlatformIO
+      # ----------------------------------------------------------------
+      - name: Install PlatformIO
+        run: |
+          python -m pip install --upgrade pip
+          pip install --upgrade platformio
+
+      # ----------------------------------------------------------------
+      # 5. Cache PlatformIO downloads (speeds up rebuilds a lot)
+      # ----------------------------------------------------------------
+      - name: Cache PlatformIO
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.platformio/.cache
+            ~/.platformio/packages
+            ~/.platformio/platforms
+          key: pio-${{ runner.os }}-${{ hashFiles(format('{0}/platformio.ini', steps.locate.outputs.project_dir)) }}
+          restore-keys: pio-${{ runner.os }}-
+
+      # ----------------------------------------------------------------
+      # 6. Build
+      # ----------------------------------------------------------------
+      - name: Build firmware
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: |
+          set -e
+          echo "Building environment: ${{ steps.env.outputs.env_name }}"
+          pio run -e ${{ steps.env.outputs.env_name }}
+
+      # ----------------------------------------------------------------
+      # 7. Try the "build-firmware" merged binary task (optional)
+      # ----------------------------------------------------------------
+      - name: Try merged firmware build (optional)
+        working-directory: ${{ steps.locate.outputs.project_dir }}
         continue-on-error: true
         run: |
-          cd src_tree
-          pio run -t build-firmware -e "${{ github.event.inputs.environment }}"
+          pio run -e ${{ steps.env.outputs.env_name }} -t build-firmware || true
 
-      - name: Collect artifacts
-        run: |
-          mkdir -p out
-          ENV="${{ github.event.inputs.environment }}"
-
-          if [ -f "src_tree/firmware.bin" ]; then
-            cp src_tree/firmware.bin out/firmware-merged.bin
-            echo "✓ merged firmware.bin"
-          fi
-
-          BUILD_DIR="src_tree/.pio/build/${ENV}"
-          if [ -d "$BUILD_DIR" ]; then
-            for f in firmware.bin firmware.elf bootloader.bin partitions.bin; do
-              [ -f "$BUILD_DIR/$f" ] && cp "$BUILD_DIR/$f" "out/$f" && echo "✓ $f"
-            done
-          fi
-
-          echo "=== out/ ==="
-          ls -la out
-
-      - name: Upload firmware artifacts
+      # ----------------------------------------------------------------
+      # 8. Upload artifacts
+      # ----------------------------------------------------------------
+      - name: Upload firmware binaries
         uses: actions/upload-artifact@v4
         with:
-          name: bruce-esp32s3-${{ github.event.inputs.environment }}
-          path: out/
-          if-no-files-found: error
+          name: brucey-esp32s3-firmware
+          path: |
+            ${{ steps.locate.outputs.project_dir }}/.pio/build/${{ steps.env.outputs.env_name }}/firmware.bin
+            ${{ steps.locate.outputs.project_dir }}/.pio/build/${{ steps.env.outputs.env_name }}/bootloader.bin
+            ${{ steps.locate.outputs.project_dir }}/.pio/build/${{ steps.env.outputs.env_name }}/partitions.bin
+            ${{ steps.locate.outputs.project_dir }}/.pio/build/${{ steps.env.outputs.env_name }}/firmware.elf
+          if-no-files-found: warn
+
+      - name: Upload build log (always)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          path: |
+            ${{ steps.locate.outputs.project_dir }}/.pio/build/${{ steps.env.outputs.env_name }}/*.bin
+          if-no-files-found: ignore
