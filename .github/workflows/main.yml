@@ -98,7 +98,26 @@ jobs:
             ~/.platformio/platforms
           key: pio-${{ runner.os }}-${{ hashFiles(format('{0}/platformio.ini', steps.locate.outputs.project_dir)) }}
           restore-keys: pio-${{ runner.os }}-
-
+       # ----------------------------------------------------------------
+# 5b. Ensure project root & src/ are in the include path
+# ----------------------------------------------------------------
+- name: Patch platformio.ini include paths
+  run: |
+    set -e
+    PROJECT_DIR="${{ steps.locate.outputs.project_dir }}"
+    INI="$PROJECT_DIR/platformio.ini"
+    echo "--- Checking if Explorer.h exists ---"
+    find "$PROJECT_DIR" -maxdepth 2 -iname "Explorer.h"
+    if ! grep -q "build_flags" "$INI"; then
+      echo "Adding build_flags to platformio.ini"
+      printf '\nbuild_flags =\n    -I .\n    -I src\n    -I include\n' >> "$INI"
+    else
+      echo "build_flags already present – appending -I paths"
+      sed -i '/build_flags/a \    -I .\n    -I src\n    -I include' "$INI"
+    fi
+    echo "--- Updated platformio.ini (tail) ---"
+    tail -n 15 "$INI"
+    
       # ----------------------------------------------------------------
       # 6. Build
       # ----------------------------------------------------------------
