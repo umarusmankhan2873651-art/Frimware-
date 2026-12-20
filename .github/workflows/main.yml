@@ -19,7 +19,7 @@ jobs:
           python-version: '3.13'
 
       # ----------------------------------------------------------------
-      # 1. Unzip brucey.zip into a workspace folder
+      # 1. Locate and unzip brucey.zip
       # ----------------------------------------------------------------
       - name: Locate and unzip brucey.zip
         run: |
@@ -36,7 +36,7 @@ jobs:
           ls -la firmware
 
       # ----------------------------------------------------------------
-      # 2. Find platformio.ini (it may be nested one folder deep)
+      # 2. Locate platformio.ini
       # ----------------------------------------------------------------
       - name: Locate platformio.ini
         id: locate
@@ -55,7 +55,73 @@ jobs:
           echo "Project dir: $PROJECT_DIR"
 
       # ----------------------------------------------------------------
-      # 3. Detect the ESP32-S3 environment name from platformio.ini
+      # 3. Show headers so we can see where Explorer.h lives
+      # ----------------------------------------------------------------
+      - name: List headers found in project
+        run: |
+          PROJECT_DIR="${{ steps.locate.outputs.project_dir }}"
+          echo "--- Searching for Explorer.h ---"
+          find "$PROJECT_DIR" -maxdepth 4 -iname "Explorer.h" || true
+          echo "--- All headers (first 60) ---"
+          find "$PROJECT_DIR" -maxdepth 4 -iname "*.h" | head -n 60
+
+      # ----------------------------------------------------------------
+      # 4. Patch platformio.ini to add include paths
+      #    (fixes: "Explorer.h: No such file or directory")
+      # ----------------------------------------------------------------
+      - name: Patch platformio.ini include paths
+        run: |
+          set -e
+          PROJECT_DIR="${{ steps.locate.outputs.project_dir }}"
+          INI="$PROJECT_DIR/platformio.ini"
+
+          # Collect every directory that contains a .h file and add it to
+          # build_flags so the compiler finds all headers regardless of where
+          # the zip extracted them.
+          echo "--- Header directories discovered ---"
+          HEADER_DIRS=$(find "$PROJECT_DIR" -maxdepth 4 -iname "*.h" -printf '%h\n' | sort -u)
+          echo "$HEADER_DIRS"
+          echo "---------------------------------------"
+
+          # Build the -I flags list (relative to PROJECT_DIR)
+          FLAGS_FILE=$(mktemp)
+          for dir in $HEADER_DIRS; do
+            REL="${dir#$PROJECT_DIR}"
+            if [ -z "$REL" ]; then
+              echo "    -I ." >> "$FLAGS_FILE"
+            else
+              echo "    -I .$REL" >> "$FLAGS_FILE"
+            fi
+          done
+          echo "--- Generated build_flags ---"
+          cat "$FLAGS_FILE"
+          echo "-----------------------------"
+
+          if grep -q "build_flags" "$INI"; then
+            echo "Appending include flags after existing build_flags line"
+            # Append after the first build_flags= line
+            awk -v flags="$(cat "$FLAGS_FILE")" '
+              /^build_flags[[:space:]]*=/ && !done {
+                print $0;
+                print flags;
+                done=1;
+                next
+              }
+              { print }
+            ' "$INI" > "${INI}.new"
+            mv "${INI}.new" "$INI"
+          else
+            echo "Adding new build_flags section to platformio.ini"
+            echo "" >> "$INI"
+            echo "build_flags =" >> "$INI"
+            cat "$FLAGS_FILE" >> "$INI"
+          fi
+
+          echo "--- platformio.ini tail ---"
+          tail -n 20 "$INI"
+
+      # ----------------------------------------------------------------
+      # 5. Detect the ESP32-S3 environment name
       # ----------------------------------------------------------------
       - name: Detect ESP32-S3 environment
         id: env
@@ -64,10 +130,13 @@ jobs:
           PROJECT_DIR="${{ steps.locate.outputs.project_dir }}"
           INI="$PROJECT_DIR/platformio.ini"
           echo "--- Environments found in platformio.ini ---"
-          grep -E '^\[env:' "$INI" | sed 's/\[env://; s/\]//'
+          grep -E '^\[env:' "$INI" | sed 's/\[env://; s/\]//' || true
 
-          # Prefer esp32-s3-devkitc-1, otherwise first env containing "s3"
-          ENV_NAME=$(grep -E '^\[env:' "$INI" | sed 's/\[env://; s/\]//' | grep -i 'esp32-s3-devkitc-1' | head -n 1 || true)
+          # Prefer BRUCEY_S3_*, then esp32-s3-devkitc-1, then any *s3* env
+          ENV_NAME=$(grep -E '^\[env:' "$INI" | sed 's/\[env://; s/\]//' | grep -i 'BRUCEY_S3' | head -n 1 || true)
+          if [ -z "$ENV_NAME" ]; then
+            ENV_NAME=$(grep -E '^\[env:' "$INI" | sed 's/\[env://; s/\]//' | grep -i 'esp32-s3' | head -n 1 || true)
+          fi
           if [ -z "$ENV_NAME" ]; then
             ENV_NAME=$(grep -E '^\[env:' "$INI" | sed 's/\[env://; s/\]//' | grep -i 's3' | head -n 1 || true)
           fi
@@ -79,7 +148,7 @@ jobs:
           echo "Using environment: $ENV_NAME"
 
       # ----------------------------------------------------------------
-      # 4. Install PlatformIO
+      # 6. Install PlatformIO
       # ----------------------------------------------------------------
       - name: Install PlatformIO
         run: |
@@ -87,7 +156,7 @@ jobs:
           pip install --upgrade platformio
 
       # ----------------------------------------------------------------
-      # 5. Cache PlatformIO downloads (speeds up rebuilds a lot)
+      # 7. Cache PlatformIO packages
       # ----------------------------------------------------------------
       - name: Cache PlatformIO
         uses: actions/cache@v4
@@ -98,28 +167,9 @@ jobs:
             ~/.platformio/platforms
           key: pio-${{ runner.os }}-${{ hashFiles(format('{0}/platformio.ini', steps.locate.outputs.project_dir)) }}
           restore-keys: pio-${{ runner.os }}-
-       # ----------------------------------------------------------------
-# 5b. Ensure project root & src/ are in the include path
-# ----------------------------------------------------------------
-- name: Patch platformio.ini include paths
-  run: |
-    set -e
-    PROJECT_DIR="${{ steps.locate.outputs.project_dir }}"
-    INI="$PROJECT_DIR/platformio.ini"
-    echo "--- Checking if Explorer.h exists ---"
-    find "$PROJECT_DIR" -maxdepth 2 -iname "Explorer.h"
-    if ! grep -q "build_flags" "$INI"; then
-      echo "Adding build_flags to platformio.ini"
-      printf '\nbuild_flags =\n    -I .\n    -I src\n    -I include\n' >> "$INI"
-    else
-      echo "build_flags already present – appending -I paths"
-      sed -i '/build_flags/a \    -I .\n    -I src\n    -I include' "$INI"
-    fi
-    echo "--- Updated platformio.ini (tail) ---"
-    tail -n 15 "$INI"
-    
+
       # ----------------------------------------------------------------
-      # 6. Build
+      # 8. Build
       # ----------------------------------------------------------------
       - name: Build firmware
         working-directory: ${{ steps.locate.outputs.project_dir }}
@@ -129,7 +179,7 @@ jobs:
           pio run -e ${{ steps.env.outputs.env_name }}
 
       # ----------------------------------------------------------------
-      # 7. Try the "build-firmware" merged binary task (optional)
+      # 9. Try merged firmware task (optional, Bruce-specific)
       # ----------------------------------------------------------------
       - name: Try merged firmware build (optional)
         working-directory: ${{ steps.locate.outputs.project_dir }}
@@ -138,7 +188,7 @@ jobs:
           pio run -e ${{ steps.env.outputs.env_name }} -t build-firmware || true
 
       # ----------------------------------------------------------------
-      # 8. Upload artifacts
+      # 10. Upload firmware binaries
       # ----------------------------------------------------------------
       - name: Upload firmware binaries
         uses: actions/upload-artifact@v4
@@ -150,12 +200,3 @@ jobs:
             ${{ steps.locate.outputs.project_dir }}/.pio/build/${{ steps.env.outputs.env_name }}/partitions.bin
             ${{ steps.locate.outputs.project_dir }}/.pio/build/${{ steps.env.outputs.env_name }}/firmware.elf
           if-no-files-found: warn
-
-      - name: Upload build log (always)
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-logs
-          path: |
-            ${{ steps.locate.outputs.project_dir }}/.pio/build/${{ steps.env.outputs.env_name }}/*.bin
-          if-no-files-found: ignore
