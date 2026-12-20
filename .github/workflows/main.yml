@@ -19,20 +19,20 @@ jobs:
           python-version: '3.13'
 
       # ----------------------------------------------------------------
-      # 1. Locate and unzip brucey.zip
+      # 1. Unzip
       # ----------------------------------------------------------------
       - name: Locate and unzip brucey.zip
         run: |
           set -e
           ZIP_PATH=$(find . -maxdepth 3 -iname "brucey.zip" | head -n 1)
           if [ -z "$ZIP_PATH" ]; then
-            echo "ERROR: brucey.zip not found in repository"
+            echo "ERROR: brucey.zip not found"
             exit 1
           fi
           echo "Found zip: $ZIP_PATH"
           mkdir -p firmware
           unzip -q "$ZIP_PATH" -d firmware
-          echo "--- Extracted top-level contents ---"
+          echo "--- Top-level ---"
           ls -la firmware
 
       # ----------------------------------------------------------------
@@ -44,84 +44,39 @@ jobs:
           set -e
           INI=$(find firmware -maxdepth 3 -iname "platformio.ini" | head -n 1)
           if [ -z "$INI" ]; then
-            echo "ERROR: platformio.ini not found after unzip"
-            echo "Directory tree:"
+            echo "ERROR: platformio.ini not found"
             find firmware -maxdepth 3 -type f | head -n 50
             exit 1
           fi
           PROJECT_DIR=$(dirname "$INI")
           echo "project_dir=$PROJECT_DIR" >> $GITHUB_OUTPUT
-          echo "platformio.ini is at: $INI"
           echo "Project dir: $PROJECT_DIR"
 
       # ----------------------------------------------------------------
-      # 3. Show headers so we can see where Explorer.h lives
+      # 3. DIAGNOSTIC — show the exact case of files in src/
       # ----------------------------------------------------------------
-      - name: List headers found in project
+      - name: Show exact filenames (case-sensitive)
         run: |
           PROJECT_DIR="${{ steps.locate.outputs.project_dir }}"
-          echo "--- Searching for Explorer.h ---"
-          find "$PROJECT_DIR" -maxdepth 4 -iname "Explorer.h" || true
-          echo "--- All headers (first 60) ---"
-          find "$PROJECT_DIR" -maxdepth 4 -iname "*.h" | head -n 60
+          echo "===================================================="
+          echo "Files in $PROJECT_DIR/src/ (exact case)"
+          echo "===================================================="
+          ls -la "$PROJECT_DIR/src/" 2>/dev/null | head -n 60 || echo "(no src/ dir)"
+
+          echo ""
+          echo "===================================================="
+          echo "Grep the actual include line in explorer.cpp"
+          echo "===================================================="
+          head -n 5 "$PROJECT_DIR/src/explorer.cpp" 2>/dev/null || echo "(no explorer.cpp)"
+
+          echo ""
+          echo "===================================================="
+          echo "All 'explorer.h' variants anywhere in project"
+          echo "===================================================="
+          find "$PROJECT_DIR" -iname "explorer.h" -exec ls -la {} \; 2>/dev/null || echo "(none)"
 
       # ----------------------------------------------------------------
-      # 4. Patch platformio.ini to add include paths
-      #    (fixes: "Explorer.h: No such file or directory")
-      # ----------------------------------------------------------------
-      - name: Patch platformio.ini include paths
-        run: |
-          set -e
-          PROJECT_DIR="${{ steps.locate.outputs.project_dir }}"
-          INI="$PROJECT_DIR/platformio.ini"
-
-          # Collect every directory that contains a .h file and add it to
-          # build_flags so the compiler finds all headers regardless of where
-          # the zip extracted them.
-          echo "--- Header directories discovered ---"
-          HEADER_DIRS=$(find "$PROJECT_DIR" -maxdepth 4 -iname "*.h" -printf '%h\n' | sort -u)
-          echo "$HEADER_DIRS"
-          echo "---------------------------------------"
-
-          # Build the -I flags list (relative to PROJECT_DIR)
-          FLAGS_FILE=$(mktemp)
-          for dir in $HEADER_DIRS; do
-            REL="${dir#$PROJECT_DIR}"
-            if [ -z "$REL" ]; then
-              echo "    -I ." >> "$FLAGS_FILE"
-            else
-              echo "    -I .$REL" >> "$FLAGS_FILE"
-            fi
-          done
-          echo "--- Generated build_flags ---"
-          cat "$FLAGS_FILE"
-          echo "-----------------------------"
-
-          if grep -q "build_flags" "$INI"; then
-            echo "Appending include flags after existing build_flags line"
-            # Append after the first build_flags= line
-            awk -v flags="$(cat "$FLAGS_FILE")" '
-              /^build_flags[[:space:]]*=/ && !done {
-                print $0;
-                print flags;
-                done=1;
-                next
-              }
-              { print }
-            ' "$INI" > "${INI}.new"
-            mv "${INI}.new" "$INI"
-          else
-            echo "Adding new build_flags section to platformio.ini"
-            echo "" >> "$INI"
-            echo "build_flags =" >> "$INI"
-            cat "$FLAGS_FILE" >> "$INI"
-          fi
-
-          echo "--- platformio.ini tail ---"
-          tail -n 20 "$INI"
-
-      # ----------------------------------------------------------------
-      # 5. Detect the ESP32-S3 environment name
+      # 4. Detect ESP32-S3 environment
       # ----------------------------------------------------------------
       - name: Detect ESP32-S3 environment
         id: env
@@ -129,11 +84,10 @@ jobs:
           set -e
           PROJECT_DIR="${{ steps.locate.outputs.project_dir }}"
           INI="$PROJECT_DIR/platformio.ini"
-          echo "--- Environments found in platformio.ini ---"
+          echo "--- Environments ---"
           grep -E '^\[env:' "$INI" | sed 's/\[env://; s/\]//' || true
 
-          # Prefer BRUCEY_S3_*, then esp32-s3-devkitc-1, then any *s3* env
-          ENV_NAME=$(grep -E '^\[env:' "$INI" | sed 's/\[env://; s/\]//' | grep -i 'BRUCEY_S3' | head -n 1 || true)
+          ENV_NAME=$(grep -E '^\[env:' "$INI" | sed 's/\[env://; s/\]//' | grep -i 'BRUCEY' | head -n 1 || true)
           if [ -z "$ENV_NAME" ]; then
             ENV_NAME=$(grep -E '^\[env:' "$INI" | sed 's/\[env://; s/\]//' | grep -i 'esp32-s3' | head -n 1 || true)
           fi
@@ -141,14 +95,107 @@ jobs:
             ENV_NAME=$(grep -E '^\[env:' "$INI" | sed 's/\[env://; s/\]//' | grep -i 's3' | head -n 1 || true)
           fi
           if [ -z "$ENV_NAME" ]; then
-            echo "ERROR: No ESP32-S3 environment found in platformio.ini"
+            echo "ERROR: no S3 env found"
             exit 1
           fi
           echo "env_name=$ENV_NAME" >> $GITHUB_OUTPUT
-          echo "Using environment: $ENV_NAME"
+          echo "Using env: $ENV_NAME"
 
       # ----------------------------------------------------------------
-      # 6. Install PlatformIO
+      # 5. FIX CASE SENSITIVITY
+      #    For every .h/.hpp file in the project, create symlinks
+      #    for the lowercase and capital-first variants, so includes
+      #    with any of those cases will resolve.
+      # ----------------------------------------------------------------
+      - name: Fix case sensitivity (symlink variants)
+        run: |
+          set -e
+          PROJECT_DIR="${{ steps.locate.outputs.project_dir }}"
+          cd "$PROJECT_DIR"
+
+          echo "--- Creating case-variant symlinks for headers ---"
+          # Process every header in the project
+          find . -type f \( -name "*.h" -o -name "*.hpp" \) \
+                 -not -path "./.pio/*" -not -path "./.git/*" | while read f; do
+            dir=$(dirname "$f")
+            base=$(basename "$f")
+
+            # lowercase variant
+            lower=$(echo "$base" | tr '[:upper:]' '[:lower:]')
+            if [ "$lower" != "$base" ] && [ ! -e "$dir/$lower" ]; then
+              ln -s "$base" "$dir/$lower"
+              echo "  + $dir/$lower -> $base"
+            fi
+
+            # capital-first variant
+            first=$(echo "$base" | cut -c1 | tr '[:lower:]' '[:upper:]')
+            rest=$(echo "$base" | cut -c2-)
+            cap="${first}${rest}"
+            if [ "$cap" != "$base" ] && [ ! -e "$dir/$cap" ]; then
+              ln -s "$base" "$dir/$cap"
+              echo "  + $dir/$cap -> $base"
+            fi
+          done
+          echo "--- Done ---"
+
+          echo ""
+          echo "--- Verify: 'explorer.h' resolution after fix ---"
+          ls -la src/*xplorer* 2>/dev/null || echo "(nothing matched)"
+
+      # ----------------------------------------------------------------
+      # 6. extra_script.py — adds every header directory to CPPPATH
+      # ----------------------------------------------------------------
+      - name: Create extra_script.py
+        run: |
+          set -e
+          PROJECT_DIR="${{ steps.locate.outputs.project_dir }}"
+          cat > "$PROJECT_DIR/extra_script.py" << 'PYEOF'
+Import('env')
+import os
+
+base = os.getcwd()
+added = []
+
+# Project root
+env.Append(CPPPATH=[base])
+added.append(base)
+
+# Every directory that contains a header
+for root, dirs, files in os.walk(base):
+    dirs[:] = [d for d in dirs if d not in ('.pio', '.git', 'node_modules')]
+    if any(f.endswith(('.h', '.hpp')) for f in files):
+        abs_root = os.path.abspath(root)
+        env.Append(CPPPATH=[abs_root])
+        added.append(abs_root)
+
+print("=== extra_script.py CPPPATH ===")
+for p in added:
+    print("  -I", p)
+print("===============================")
+PYEOF
+          echo "Created extra_script.py"
+
+      # ----------------------------------------------------------------
+      # 7. Wire extra_script into the chosen env
+      # ----------------------------------------------------------------
+      - name: Patch platformio.ini to use extra_script
+        run: |
+          set -e
+          PROJECT_DIR="${{ steps.locate.outputs.project_dir }}"
+          ENV_NAME="${{ steps.env.outputs.env_name }}"
+          INI="$PROJECT_DIR/platformio.ini"
+
+          # Remove any existing extra_scripts lines
+          sed -i '/^extra_scripts[[:space:]]*=/d' "$INI"
+
+          # Insert right after the env header
+          sed -i "/\[env:${ENV_NAME}\]/a extra_scripts = pre:extra_script.py" "$INI"
+
+          echo "--- platformio.ini tail ---"
+          tail -n 25 "$INI"
+
+      # ----------------------------------------------------------------
+      # 8. Install PlatformIO
       # ----------------------------------------------------------------
       - name: Install PlatformIO
         run: |
@@ -156,7 +203,7 @@ jobs:
           pip install --upgrade platformio
 
       # ----------------------------------------------------------------
-      # 7. Cache PlatformIO packages
+      # 9. Cache PlatformIO (faster re-runs)
       # ----------------------------------------------------------------
       - name: Cache PlatformIO
         uses: actions/cache@v4
@@ -169,28 +216,20 @@ jobs:
           restore-keys: pio-${{ runner.os }}-
 
       # ----------------------------------------------------------------
-      # 8. Build
+      # 10. Build
       # ----------------------------------------------------------------
       - name: Build firmware
         working-directory: ${{ steps.locate.outputs.project_dir }}
         run: |
           set -e
-          echo "Building environment: ${{ steps.env.outputs.env_name }}"
+          echo "Building: ${{ steps.env.outputs.env_name }}"
           pio run -e ${{ steps.env.outputs.env_name }}
 
       # ----------------------------------------------------------------
-      # 9. Try merged firmware task (optional, Bruce-specific)
-      # ----------------------------------------------------------------
-      - name: Try merged firmware build (optional)
-        working-directory: ${{ steps.locate.outputs.project_dir }}
-        continue-on-error: true
-        run: |
-          pio run -e ${{ steps.env.outputs.env_name }} -t build-firmware || true
-
-      # ----------------------------------------------------------------
-      # 10. Upload firmware binaries
+      # 11. Upload firmware
       # ----------------------------------------------------------------
       - name: Upload firmware binaries
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: brucey-esp32s3-firmware
